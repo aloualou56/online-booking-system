@@ -4,6 +4,8 @@ A SaaS-ready appointment booking platform (Reserva) built with Django. Full mult
 This was build together with https://github.com/Giormall
 It is a cleaned reupload from the private project we had together. The reupload happened because of sensitive data such as API keys and such was up in the repo.
 
+> **Status:** Reserva ran as a live site for a long time and was tested for months. Everything has been tested except the payments: the Stripe flow (deposits, refunds, cancellation fees) has not been tested yet.
+
 ## ⭐ Core Features
 
 ### 🏢 Multi-Tenant Business Management
@@ -22,6 +24,7 @@ It is a cleaned reupload from the private project we had together. The reupload 
 - **Guest contact preferences**: email, SMS, or both
 
 ### 💰 Payments & Deposits
+> ⚠️ **Not yet tested:** the payments flow is implemented but has not been tested yet. Use Stripe test keys first.
 - **Stripe integration** for secure payments
 - **Configurable deposits** (% of booking price) with refund logic
 - **Flexible pricing**: price locked at booking time
@@ -135,6 +138,7 @@ Minimum env vars (see `.env`):
 - Set `STRIPE_SECRET_KEY` and `STRIPE_PUBLIC_KEY` in your `.env`.
 - Configure `STRIPE_WEBHOOK_SECRET` for webhook verification.
 - Webhook endpoint: `/payments/webhook/` (configure in Stripe dashboard).
+- Payments have not been tested yet, so start with Stripe test keys (`pk_test_...` / `sk_test_...`) before going live.
 
 ## Twilio setup
 
@@ -309,10 +313,13 @@ After this the account can log in at `/superadmin/` and approve professionals, v
 
 
 
-## Tests
+## Testing status
 
-There are no automated tests included yet. Recommended next steps:
+Reserva ran as a live site and was tested for months. Everything has been tested except the payments: the Stripe integration (deposits, refunds and cancellation fees) has not been tested yet.
 
+No automated test suite is included yet. Recommended next steps:
+
+- Test the payments flow end to end in Stripe test mode, including the webhook
 - Add unit tests for availability logic (`bookings.utils`) and booking/cancellation flows
 - Add integration tests for the public booking AJAX endpoints
 
