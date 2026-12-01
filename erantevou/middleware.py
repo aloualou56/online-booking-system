@@ -1,115 +1,129 @@
 """
-Security middleware for adding security headers with automatic cross-business support.
+Security headers middleware.
+
+Responsibilities:
+- CORS: only the public, read-only JSON availability endpoints are readable
+  cross-origin, with ``Access-Control-Allow-Origin: *`` and never with
+  credentials. Every other response has any CORS header removed.
+- Framing: only the embeddable widget and the public booking flow it can
+  navigate to may be framed by other sites. Everything else is sent with
+  ``X-Frame-Options: DENY`` and ``frame-ancestors 'none'``.
+- Content-Security-Policy: built from the ``CSP_*`` settings and sent on every
+  response, unless the view already set its own policy (e.g. the sandboxed
+  custom landing pages).
 """
 from django.conf import settings
 from django.utils.deprecation import MiddlewareMixin
 
 
+# URL names (namespace:name) of public, read-only JSON endpoints that third-party
+# sites may call. They return only availability data and need no cookies.
+PUBLIC_CORS_VIEW_NAMES = frozenset({
+    'public_booking:get_slots',   # /b/<slug>/api/slots/
+    'public_booking:get_dates',   # /b/<slug>/api/dates/
+})
+
+# URL names of pages that may be displayed inside an <iframe> on other sites:
+# the widget itself plus the public booking pages the widget submits to or
+# redirects to (create -> success, errors -> booking page -> confirm).
+FRAMEABLE_VIEW_NAMES = frozenset({
+    'widget',                             # /widget/<slug>/
+    'public_booking:booking_page',        # /b/<slug>/
+    'public_booking:booking_confirm',     # /b/<slug>/confirm/
+    'public_booking:booking_create',      # /b/<slug>/create/
+    'public_booking:booking_success',     # /b/<slug>/success/<id>/
+})
+
+CORS_HEADERS = (
+    'Access-Control-Allow-Origin',
+    'Access-Control-Allow-Credentials',
+    'Access-Control-Allow-Methods',
+    'Access-Control-Allow-Headers',
+    'Access-Control-Expose-Headers',
+    'Access-Control-Max-Age',
+)
+
+CSP_SETTINGS = (
+    ('CSP_DEFAULT_SRC', 'default-src'),
+    ('CSP_SCRIPT_SRC', 'script-src'),
+    ('CSP_STYLE_SRC', 'style-src'),
+    ('CSP_FONT_SRC', 'font-src'),
+    ('CSP_IMG_SRC', 'img-src'),
+    ('CSP_CONNECT_SRC', 'connect-src'),
+    ('CSP_OBJECT_SRC', 'object-src'),
+    ('CSP_BASE_URI', 'base-uri'),
+)
+
+
+def _view_name(request):
+    match = getattr(request, 'resolver_match', None)
+    return match.view_name if match else None
+
+
+def cross_business_access_enabled():
+    """Whether third-party sites may embed the widget and read the public APIs."""
+    return bool(getattr(settings, 'ENABLE_CROSS_BUSINESS_ACCESS', True))
+
+
 class SecurityHeadersMiddleware(MiddlewareMixin):
-    """Add security headers with automatic cross-business integration support."""
+    """Apply CORS, framing and CSP headers based on an explicit allowlist."""
 
     def process_response(self, request, response):
-        # CORS Headers for automatic cross-business API access
-        origin = request.META.get('HTTP_ORIGIN')
+        # Never let a view reflect an Origin or enable credentials; CORS is
+        # decided here only.
+        for header in CORS_HEADERS:
+            if header in response:
+                del response[header]
 
-        # Automatically allow cross-origin requests for API/widget endpoints or in debug mode
-        # In production, be more permissive to ensure cross-business integration works
-        if (settings.DEBUG or
-            self.is_cross_business_endpoint(request) or
-            getattr(settings, 'ENABLE_CROSS_BUSINESS_ACCESS', True)):
+        # Debug/diagnostic headers must never leak.
+        for header in ('X-Debug-Path', 'X-Debug-Host', 'X-Cross-Business-Enabled'):
+            if header in response:
+                del response[header]
 
-            response['Access-Control-Allow-Origin'] = origin or '*'
-            response['Access-Control-Allow-Credentials'] = 'true'
-            response['Access-Control-Allow-Methods'] = 'GET, POST, PUT, DELETE, OPTIONS'
-            response['Access-Control-Allow-Headers'] = 'Accept, Accept-Language, Content-Language, Content-Type, Authorization, X-Requested-With, X-CSRFToken'
-            response['Access-Control-Max-Age'] = '86400'  # 24 hours
+        if self.is_public_cors_endpoint(request):
+            response['Access-Control-Allow-Origin'] = '*'
+            response['Access-Control-Allow-Methods'] = 'GET, OPTIONS'
+            response['Access-Control-Allow-Headers'] = 'Accept, Accept-Language, Content-Type, X-Requested-With'
+            response['Access-Control-Max-Age'] = '86400'
 
-        # Handle preflight OPTIONS requests
-        if request.method == 'OPTIONS':
-            response.status_code = 200
-            return response
-
-        # For cross-business integration testing, remove restrictive headers more aggressively
-        if getattr(settings, 'ENABLE_CROSS_BUSINESS_ACCESS', True):
-            # Always remove X-Frame-Options to allow embedding from any domain
+        frameable = self.is_cross_business_endpoint(request)
+        if frameable:
             if 'X-Frame-Options' in response:
                 del response['X-Frame-Options']
+            frame_ancestors = '*'
+        else:
+            response['X-Frame-Options'] = 'DENY'
+            frame_ancestors = "'none'"
 
-        # Handle X-Frame-Options and CSP for cross-business endpoints
-        if self.is_cross_business_endpoint(request):
-            # For cross-business endpoints, remove ALL restrictive headers
-            headers_to_remove = ['X-Frame-Options', 'Content-Security-Policy']
-            for header in headers_to_remove:
-                if header in response:
-                    del response[header]
-
-            # Add debug headers to confirm cross-business handling
-            response['X-Cross-Business-Enabled'] = 'true'
-            response['X-Debug-Path'] = request.path
-            response['X-Debug-Host'] = request.get_host()
-            return response
-
-        # Content-Security-Policy - only for non-embeddable content
-        csp_parts = []
-
-        csp_mappings = [
-            ('CSP_DEFAULT_SRC', 'default-src'),
-            ('CSP_SCRIPT_SRC', 'script-src'),
-            ('CSP_STYLE_SRC', 'style-src'),
-            ('CSP_FONT_SRC', 'font-src'),
-            ('CSP_IMG_SRC', 'img-src'),
-            ('CSP_CONNECT_SRC', 'connect-src'),
-        ]
-
-        # Only add frame-ancestors for internal pages, not embeddable ones
-        for setting_name, directive in csp_mappings:
-            if hasattr(settings, setting_name):
-                sources = getattr(settings, setting_name)
-                # Filter out wildcard for internal pages for better security
-                if directive == 'default-src' and '*' in sources:
-                    sources = tuple(src for src in sources if src != '*')
-                    sources = sources or ("'self'",)
-                csp_parts.append(f"{directive} {' '.join(sources)}")
-
-        if csp_parts:
-            response['Content-Security-Policy'] = '; '.join(csp_parts)
+        # Views that set their own policy (sandboxed user content) keep it.
+        if 'Content-Security-Policy' not in response:
+            policy = self.build_csp()
+            policy.append(f'frame-ancestors {frame_ancestors}')
+            response['Content-Security-Policy'] = '; '.join(policy)
 
         return response
 
-    def is_cross_business_endpoint(self, request):
-        """Check if this is an endpoint designed for cross-business integration."""
-        path = request.path
+    @staticmethod
+    def build_csp():
+        parts = []
+        for setting_name, directive in CSP_SETTINGS:
+            sources = getattr(settings, setting_name, None)
+            if sources:
+                parts.append(f"{directive} {' '.join(sources)}")
+        return parts
 
-        # Automatically allow embedding for multiple URL patterns
-        cross_business_patterns = [
-            '/b/',            # Business booking URLs (b/business-slug/)
-            '/api/',          # All API endpoints
-            '/booking/',      # Public booking pages
-            '/widget/',       # Widget endpoints
-            '/embed/',        # Embed endpoints
-        ]
+    @staticmethod
+    def is_public_cors_endpoint(request):
+        """Public read-only JSON endpoints that any origin may read (no credentials)."""
+        if not cross_business_access_enabled():
+            return False
+        if request.method not in ('GET', 'HEAD', 'OPTIONS'):
+            return False
+        return _view_name(request) in PUBLIC_CORS_VIEW_NAMES
 
-        # Check if path matches any cross-business pattern
-        if any(pattern in path for pattern in cross_business_patterns):
-            return True
-
-        # Special handling for root domain and subdomain routing
-        # If the site uses subdomain routing (business.reserva.gr), handle root paths
-        host = request.get_host().lower()
-        if not host.startswith('www.') and host != 'reserva.gr' and host != '127.0.0.1' and host != 'localhost':
-            # This might be a business subdomain, allow embedding
-            return True
-
-        # Handle numeric IDs or other business identifier patterns
-        # Pattern like /6/dedi/iran/ or /123/business-name/
-        import re
-        if re.match(r'^/\d+/', path):
-            return True
-
-        # Allow embedding for short paths that might be business URLs
-        path_parts = [p for p in path.split('/') if p]
-        if len(path_parts) <= 3 and path_parts:
-            # This could be a business URL pattern
-            return True
-
-        return False
+    @staticmethod
+    def is_cross_business_endpoint(request):
+        """Pages that third-party sites may embed in an iframe (explicit allowlist)."""
+        if not cross_business_access_enabled():
+            return False
+        return _view_name(request) in FRAMEABLE_VIEW_NAMES

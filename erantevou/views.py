@@ -1,4 +1,5 @@
 from django.shortcuts import render, get_object_or_404, redirect
+from django.conf import settings
 from django.http import HttpResponse
 from django.http import JsonResponse
 from django.http import Http404
@@ -121,7 +122,8 @@ def business_custom_page_view(request, business_slug):
         <iframe src="{escape(widget_url)}" title="Reserva Booking Widget" style="width:100%;min-height:900px;border:0;display:block;background:#fff;"></iframe>
     </div>
     <p style="text-align:center;margin-top:12px;font:600 14px/1.4 Arial,sans-serif;color:#6b7280;">
-        Online booking powered by Reserva
+        Online booking powered by Reserva &middot;
+        <a href="{escape(booking_url)}" target="_top" rel="noopener" style="color:#c9a227;">Open the booking page</a>
     </p>
 </section>
 '''
@@ -148,7 +150,17 @@ def business_custom_page_view(request, business_slug):
             html_text += widget_embed
 
     response = HttpResponse(html_text, content_type='text/html; charset=utf-8')
-    response['X-Frame-Options'] = 'ALLOWALL'
+    # The HTML is uploaded by the business and may contain arbitrary scripts.
+    # A CSP sandbox without allow-same-origin runs it in an opaque origin, so it
+    # cannot read this site's cookies, storage or same-origin responses, and
+    # cannot act with the visitor's session. Links to the real booking page
+    # still work via top-level navigation on click and escaping popups.
+    response['Content-Security-Policy'] = (
+        'sandbox allow-scripts allow-popups allow-forms '
+        'allow-popups-to-escape-sandbox allow-top-navigation-by-user-activation; '
+        "frame-ancestors 'none'"
+    )
+    response['X-Content-Type-Options'] = 'nosniff'
     return response
 
 
@@ -232,34 +244,38 @@ def pwa_offline_view(request):
 
 
 def pwa_service_worker_view(request):
-    """Root-scoped service worker for caching shell and offline fallback."""
-    cache_name = 'reserva-pwa-v5'
+    """Root-scoped service worker: caches static assets and an offline page only.
+
+    Page navigations are network-only and never stored, so authenticated pages
+    (bookings, profile, panels) never end up in the shared Cache Storage.
+    """
+    # Bump the version whenever the caching strategy changes; the activate
+    # handler deletes every cache with a different name.
+    cache_name = 'reserva-pwa-v6'
     offline_url = reverse('pwa_offline')
+    static_prefix = settings.STATIC_URL
     core_urls = [
-    '/',
-    offline_url,
+        offline_url,
         reverse('pwa_manifest'),
-    static('css/style.css') + '?v=20260426-1',
-    static('css/business-panel.css') + '?v=20260426-1',
+        static('css/style.css') + '?v=20260426-1',
+        static('css/business-panel.css') + '?v=20260426-1',
         static('img/pwa-192.png'),
         static('img/pwa-512.png'),
-    static('favicon.svg'),
+        static('favicon.svg'),
     ]
 
-    urls_js = ',\n  '.join([f"'{u}'" for u in core_urls])
     sw_body = f"""
-const CACHE_NAME = '{cache_name}';
-const OFFLINE_URL = '{offline_url}';
-const CORE_ASSETS = [
-    {urls_js}
-];
+const CACHE_NAME = {json.dumps(cache_name)};
+const OFFLINE_URL = {json.dumps(offline_url)};
+const STATIC_PREFIX = {json.dumps(static_prefix)};
+const CORE_ASSETS = {json.dumps(core_urls)};
 
 self.addEventListener('install', (event) => {{
     event.waitUntil(
         caches.open(CACHE_NAME).then((cache) =>
             Promise.all(
                 CORE_ASSETS.map((url) =>
-                    fetch(url, {{ cache: 'no-store' }})
+                    fetch(url, {{ cache: 'no-store', credentials: 'omit' }})
                         .then((resp) => {{
                             if (!resp || !resp.ok) return null;
                             return cache.put(url, resp.clone());
@@ -283,41 +299,41 @@ self.addEventListener('activate', (event) => {{
     self.clients.claim();
 }});
 
-self.addEventListener('fetch', (event) => {{
-    if (event.request.method !== 'GET') return;
+function isCacheableAsset(url) {{
+    if (url.origin !== self.location.origin) return false;
+    if (url.pathname.startsWith(STATIC_PREFIX)) return true;
+    return CORE_ASSETS.includes(url.pathname + url.search);
+}}
 
+self.addEventListener('fetch', (event) => {{
     const req = event.request;
+    if (req.method !== 'GET') return;
+
     const url = new URL(req.url);
 
+    // Pages: always from the network, never stored. Offline -> fallback page.
     if (req.mode === 'navigate') {{
         event.respondWith(
-            fetch(req)
-                .then((resp) => {{
-                    if (resp && resp.status === 200) {{
-                        const copy = resp.clone();
-                        caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
-                    }}
-                    return resp;
-                }})
-                .catch(() => caches.match(req).then((cached) => cached || caches.match(OFFLINE_URL)))
+            fetch(req).catch(() => caches.match(OFFLINE_URL))
         );
         return;
     }}
 
-    if (url.origin === self.location.origin) {{
-        event.respondWith(
-            caches.match(req).then((cached) => {{
-                if (cached) return cached;
-                return fetch(req).then((resp) => {{
-                    if (resp && resp.status === 200 && resp.type === 'basic') {{
-                        const copy = resp.clone();
-                        caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
-                    }}
-                    return resp;
-                }});
-            }})
-        );
-    }}
+    // Only static assets are served from / written to the cache.
+    if (!isCacheableAsset(url)) return;
+
+    event.respondWith(
+        caches.match(req).then((cached) => {{
+            if (cached) return cached;
+            return fetch(req).then((resp) => {{
+                if (resp && resp.status === 200 && resp.type === 'basic') {{
+                    const copy = resp.clone();
+                    caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+                }}
+                return resp;
+            }});
+        }})
+    );
 }});
 """.strip()
 

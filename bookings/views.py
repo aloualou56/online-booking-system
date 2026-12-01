@@ -19,6 +19,10 @@ from notifications.models import SystemSettings
 from notifications.utils import send_employee_new_booking_email
 from businesses.customer_utils import upsert_business_customer_from_booking
 from .guest_otp_utils import generate_guest_booking_otp, send_guest_booking_otps
+from accounts.security import (
+    client_ip, hit_rate_limit, otp_matches, register_otp_failure, clear_otp_failures,
+)
+import hmac
 
 GUEST_BOOKING_PENDING_SESSION_KEY = 'guest_booking_pending'
 GUEST_BOOKING_OTP_SESSION_KEY = 'guest_booking_otp_state'
@@ -298,7 +302,7 @@ def booking_create(request, business_slug):
                 }
             )
     
-    service = get_object_or_404(Service, id=request.POST.get('service_id'), business=business)
+    service = get_object_or_404(Service, id=request.POST.get('service_id'), business=business, is_active=True)
 
     if service.duration_minutes < 5:
         messages.error(request, 'Η υπηρεσία έχει μη έγκυρη διάρκεια. Επικοινωνήστε με την επιχείρηση.')
@@ -347,8 +351,16 @@ def booking_create(request, business_slug):
         if not sms_enabled and customer_contact_preference in ['phone', 'both']:
             customer_contact_preference = 'email'
 
-    booking_date = datetime.strptime(date_str, '%Y-%m-%d').date()
-    start_time = datetime.strptime(start_time_str, '%H:%M').time()
+    try:
+        booking_date = datetime.strptime(date_str or '', '%Y-%m-%d').date()
+        start_time = datetime.strptime(start_time_str or '', '%H:%M').time()
+    except ValueError:
+        messages.error(request, 'Μη έγκυρη ημερομηνία ή ώρα.')
+        return redirect('public_booking:booking_page', business_slug=business_slug)
+    now_local = timezone.localtime()
+    if (booking_date, start_time) < (now_local.date(), now_local.time().replace(second=0, microsecond=0)):
+        messages.error(request, 'Δεν μπορείτε να κλείσετε ραντεβού σε παρελθοντική ώρα.')
+        return redirect('public_booking:booking_page', business_slug=business_slug)
     end_time = (datetime.combine(booking_date, start_time) +
                 timedelta(minutes=service.duration_minutes)).time()
 
@@ -359,10 +371,10 @@ def booking_create(request, business_slug):
         return redirect('public_booking:booking_page', business_slug=business_slug)
 
     with transaction.atomic():
-        # Acquire row-level lock on existing bookings for the same slot to prevent double-booking
-        Booking.objects.select_for_update().filter(
-            employee=employee, date=booking_date
-        ).values('id')  # evaluates the queryset, acquiring the lock
+        # Serialize bookings per business: lock the business row so two concurrent
+        # requests cannot both pass the availability check and insert overlapping rows.
+        # (Locking existing booking rows cannot stop a concurrent INSERT.)
+        Business.objects.select_for_update().get(pk=business.pk)
 
         # Re-verify slot availability under the lock
         if use_capacity_mode:
@@ -432,19 +444,37 @@ def booking_create(request, business_slug):
                             }
                         )
 
-                if require_email_otp and email_otp_entered != otp_state.get('email_otp'):
-                    messages.error(request, 'Ο email OTP δεν είναι σωστός.')
+                otp_scope = f"guest-booking:{request.session.session_key}:{otp_state.get('expires_at', 0)}"
+                email_ok = (not require_email_otp) or otp_matches(otp_state.get('email_otp'), email_otp_entered)
+                sms_ok = (not require_sms_otp) or otp_matches(otp_state.get('sms_otp'), sms_otp_entered)
+                if not (email_ok and sms_ok):
+                    if register_otp_failure(otp_scope):
+                        request.session.pop(GUEST_BOOKING_PENDING_SESSION_KEY, None)
+                        request.session.pop(GUEST_BOOKING_OTP_SESSION_KEY, None)
+                        messages.error(request, 'Πάρα πολλές λάθος προσπάθειες. Ξεκινήστε την κράτηση ξανά.')
+                        return redirect('public_booking:booking_page', business_slug=business_slug)
+                    if not email_ok:
+                        messages.error(request, 'Ο email OTP δεν είναι σωστός.')
+                    else:
+                        messages.error(request, 'Ο SMS OTP δεν είναι σωστός.')
                     return _render_guest_booking_verification(request, business, payload)
-
-                if require_sms_otp and sms_otp_entered != otp_state.get('sms_otp'):
-                    messages.error(request, 'Ο SMS OTP δεν είναι σωστός.')
-                    return _render_guest_booking_verification(request, business, payload)
+                clear_otp_failures(otp_scope)
 
                 request.session.pop(GUEST_BOOKING_PENDING_SESSION_KEY, None)
                 request.session.pop(GUEST_BOOKING_OTP_SESSION_KEY, None)
             else:
                 require_email_otp = guest_contact_preference in ['email', 'both']
                 require_sms_otp = sms_enabled and guest_contact_preference in ['phone', 'both']
+
+                # Protect against SMS/e-mail bombing and SMS credit abuse.
+                limited = hit_rate_limit(f'guest-otp-ip:{client_ip(request)}', 10, 60 * 60)
+                if require_sms_otp and guest_phone:
+                    limited = hit_rate_limit(f'guest-otp-phone:{guest_phone}', 5, 60 * 60) or limited
+                if require_email_otp and guest_email:
+                    limited = hit_rate_limit(f'guest-otp-email:{guest_email.lower()}', 5, 60 * 60) or limited
+                if limited:
+                    messages.error(request, 'Πάρα πολλά αιτήματα κωδικών επιβεβαίωσης. Δοκιμάστε ξανά αργότερα.')
+                    return redirect('public_booking:booking_page', business_slug=business_slug)
 
                 email_otp = generate_guest_booking_otp() if require_email_otp else ''
                 sms_otp = generate_guest_booking_otp() if require_sms_otp else ''
@@ -874,7 +904,13 @@ def guest_short_link(request, guest_code):
         customer__isnull=True,
     )
 
-    if not booking.guest_access_token or not booking.guest_access_token.startswith(token_prefix):
+    # Require a real token prefix (an empty prefix would match every booking)
+    # and compare in constant time.
+    if (
+        not booking.guest_access_token
+        or len(token_prefix) < 8
+        or not hmac.compare_digest(booking.guest_access_token[:len(token_prefix)], token_prefix)
+    ):
         from django.http import Http404
         raise Http404('Invalid guest link')
 

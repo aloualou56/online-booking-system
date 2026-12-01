@@ -1,5 +1,6 @@
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth.decorators import login_required
+from django.views.decorators.http import require_POST
 from django.contrib import messages
 from django.db.models import Count, Sum, Avg, Q
 from django.utils import timezone
@@ -110,6 +111,7 @@ def pending_professionals(request):
 
 @login_required
 @super_admin_required
+@require_POST
 def approve_professional(request, user_id):
     """Approve a professional account."""
     user = get_object_or_404(CustomUser, id=user_id, role='professional')
@@ -165,6 +167,7 @@ def approve_professional(request, user_id):
 
 @login_required
 @super_admin_required
+@require_POST
 def reject_professional(request, user_id):
     """Reject/delete a professional account."""
     if request.method != 'POST':
@@ -299,6 +302,7 @@ def delete_customer(request, user_id):
 
 @login_required
 @super_admin_required
+@require_POST
 def toggle_professional(request, user_id):
     """Activate/deactivate a professional."""
     user = get_object_or_404(CustomUser, id=user_id, role='professional')

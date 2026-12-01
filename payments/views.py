@@ -6,10 +6,14 @@ from django.views.decorators.csrf import csrf_exempt
 from django.conf import settings
 import stripe
 import json
+import logging
+
+logger = logging.getLogger(__name__)
 
 from bookings.models import Booking
 from .models import Payment
 from .utils import create_checkout_session
+from django.db import transaction
 
 
 @login_required
@@ -33,8 +37,9 @@ def create_checkout(request, booking_id):
     try:
         session = create_checkout_session(booking, success_url, cancel_url)
         return redirect(session.url, code=303)
-    except Exception as e:
-        messages.error(request, f'Σφάλμα πληρωμής: {str(e)}')
+    except Exception:
+        logger.exception('Stripe checkout creation failed for booking %s', booking.id)
+        messages.error(request, 'Σφάλμα κατά τη δημιουργία της πληρωμής. Δοκιμάστε ξανά.')
         return redirect('public_booking:booking_page',
                         business_slug=booking.business.slug)
 
@@ -44,12 +49,19 @@ def payment_success(request, booking_id):
     """Handle successful payment return from Stripe."""
     booking = get_object_or_404(Booking, id=booking_id, customer=request.user)
 
-    # Update booking payment status
-    booking.payment_status = 'paid'
-    booking.save()
+    # The return URL can be opened by anyone, so never trust it on its own:
+    # ask Stripe whether the checkout session was actually paid.
+    newly_paid = _mark_booking_paid_if_stripe_confirms(booking)
+    booking.refresh_from_db()
 
-    # Send confirmation SMS only for already-confirmed bookings.
-    if booking.status == 'confirmed':
+    if booking.payment_status != 'paid':
+        messages.info(request, 'Η πληρωμή σας επεξεργάζεται. Θα λάβετε επιβεβαίωση μόλις ολοκληρωθεί.')
+        return redirect('public_booking:booking_success',
+                        business_slug=booking.business.slug,
+                        booking_id=booking.id)
+
+    # Send confirmation only once, when the payment was just confirmed here.
+    if newly_paid and booking.status == 'confirmed':
         should_send_sms = booking.customer_contact_preference in ['phone', 'both']
         should_send_email = booking.customer_contact_preference in ['email', 'both']
 
@@ -64,6 +76,41 @@ def payment_success(request, booking_id):
     return redirect('public_booking:booking_success',
                     business_slug=booking.business.slug,
                     booking_id=booking.id)
+
+
+def _mark_booking_paid_if_stripe_confirms(booking):
+    """Check the booking's latest Checkout Session with Stripe. Returns True if it was just marked paid."""
+    payment = (
+        Payment.objects.filter(booking=booking)
+        .exclude(stripe_checkout_session_id='')
+        .order_by('-created_at')
+        .first()
+    )
+    if payment is None:
+        return False
+    try:
+        session = stripe.checkout.Session.retrieve(payment.stripe_checkout_session_id)
+    except stripe.error.StripeError:
+        logger.exception('Could not verify Stripe session for booking %s', booking.id)
+        return False
+    if session.get('payment_status') != 'paid':
+        return False
+    return _apply_paid_session(payment, session)
+
+
+def _apply_paid_session(payment, session):
+    """Idempotently mark a payment and its booking as paid. Returns True on first transition."""
+    with transaction.atomic():
+        payment = Payment.objects.select_for_update().get(pk=payment.pk)
+        booking = Booking.objects.select_for_update().get(pk=payment.booking_id)
+        if booking.payment_status == 'paid' and payment.status == 'succeeded':
+            return False
+        payment.stripe_payment_intent_id = session.get('payment_intent') or ''
+        payment.status = 'succeeded'
+        payment.save()
+        booking.payment_status = 'paid'
+        booking.save(update_fields=['payment_status', 'updated_at'])
+        return True
 
 
 @login_required
@@ -93,19 +140,17 @@ def stripe_webhook(request):
         session = event['data']['object']
         booking_id = session.get('metadata', {}).get('booking_id')
 
-        if booking_id:
+        if booking_id and session.get('payment_status') == 'paid':
             try:
                 payment = Payment.objects.get(
                     stripe_checkout_session_id=session['id']
                 )
-                payment.stripe_payment_intent_id = session.get('payment_intent', '')
-                payment.status = 'succeeded'
-                payment.save()
-
-                booking = payment.booking
-                booking.payment_status = 'paid'
-                booking.save()
             except Payment.DoesNotExist:
-                pass
+                logger.warning('Stripe webhook for unknown checkout session %s', session.get('id'))
+            else:
+                if str(payment.booking_id) == str(booking_id):
+                    _apply_paid_session(payment, session)
+                else:
+                    logger.warning('Stripe session %s metadata does not match booking', session.get('id'))
 
     return HttpResponse(status=200)

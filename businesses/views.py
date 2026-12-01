@@ -12,12 +12,23 @@ from django.conf import settings as django_settings
 from datetime import datetime, timedelta
 import csv
 import re
+import secrets
+from django.db import transaction
+from django.views.decorators.http import require_POST
 from accounts.decorators import professional_required
+from accounts.security import safe_next_url
 from .models import Business, Employee, Service, WorkingHours, SpecialDayOff, BusinessHours, BusinessDayOff, EmployeeInvitation
 from bookings.models import Booking, BookingStatusLog
 from notifications.models import News
 from notifications.utils import send_booking_approval_notifications, send_employee_new_booking_email
 from .customer_utils import business_customer_queryset, upsert_business_customer_from_booking
+
+def _csv_safe(value):
+    """Neutralize spreadsheet formula injection (=, +, -, @ at the start of a cell)."""
+    if isinstance(value, str) and value[:1] in ('=', '+', '-', '@', '\t', '\r'):
+        return "'" + value
+    return value
+
 
 def _ensure_business_hours(business):
     """Create default BusinessHours rows (Mon-Fri 09-17, Sat-Sun closed) if none exist."""
@@ -995,7 +1006,7 @@ def export_bookings_csv(request):
         customer_name = booking.customer.get_full_name() if booking.customer else booking.guest_name
         customer_phone = booking.customer_phone or booking.guest_phone or (booking.customer.phone if booking.customer else '')
         customer_email = booking.customer.email if booking.customer else booking.guest_email
-        writer.writerow([
+        writer.writerow([_csv_safe(v) for v in [
             booking.id,
             booking.date.strftime('%d/%m/%Y'),
             f'{booking.start_time.strftime("%H:%M")}-{booking.end_time.strftime("%H:%M")}',
@@ -1009,7 +1020,7 @@ def export_bookings_csv(request):
             booking.price_at_booking,
             booking.get_payment_status_display(),
             booking.created_at.strftime('%d/%m/%Y %H:%M'),
-        ])
+        ]])
 
     # Encode with UTF-8 BOM so Excel recognizes Greek characters
     csv_content = output.getvalue()
@@ -1039,7 +1050,7 @@ def export_bookings_xlsx(request):
         rows.append([
             booking.id,
             booking.date.strftime('%d/%m/%Y'),
-            f'{booking.start_time.strftime("H:%M")}-{booking.end_time.strftime("H:%M")}',
+            f'{booking.start_time.strftime("%H:%M")}-{booking.end_time.strftime("%H:%M")}',
             booking.get_status_display(),
             customer_name,
             customer_phone,
@@ -1174,9 +1185,8 @@ def manual_booking_add(request):
         from bookings.utils import get_available_slots, get_available_slots_capacity
 
         with transaction.atomic():
-            Booking.objects.select_for_update().filter(
-                employee=employee, date=booking_date
-            ).values('id')
+            # Lock the business row so concurrent bookings are checked one at a time.
+            Business.objects.select_for_update().get(pk=business.pk)
 
             if use_capacity_mode:
                 available = get_available_slots_capacity(business, service, booking_date)
@@ -1253,6 +1263,7 @@ def manual_booking_add(request):
 
 @login_required
 @professional_required
+@require_POST
 def approve_booking(request, booking_id):
     """Approve a pending booking."""
     business = _get_accessible_business(request)
@@ -1282,6 +1293,7 @@ def approve_booking(request, booking_id):
 
 @login_required
 @professional_required
+@require_POST
 def reject_booking(request, booking_id):
     """Reject a pending or confirmed booking."""
     business = _get_accessible_business(request)
@@ -1322,10 +1334,14 @@ def reject_booking(request, booking_id):
 
 @login_required
 @professional_required
+@require_POST
 def mark_no_show(request, booking_id):
     """Mark a booking as no-show."""
     business = _get_accessible_business(request)
     booking = get_object_or_404(Booking, id=booking_id, business=business)
+    if booking.status not in ('pending', 'confirmed', 'completed'):
+        messages.error(request, 'Δεν μπορείτε να αλλάξετε αυτή την κατάσταση ραντεβού.')
+        return redirect('businesses:booking_list')
     old_status = booking.status
     booking.status = 'no_show'
     booking.save()
@@ -1339,18 +1355,22 @@ def mark_no_show(request, booking_id):
     )
 
     messages.info(request, f'Το ραντεβού #{booking.id} σημειώθηκε ως no-show.')
-    next_url = request.POST.get('next', '').strip()
-    if next_url.startswith('/'):
+    next_url = safe_next_url(request, request.POST.get('next'))
+    if next_url:
         return redirect(next_url)
     return redirect('businesses:booking_list')
 
 
 @login_required
 @professional_required
+@require_POST
 def mark_completed(request, booking_id):
     """Mark a booking as completed."""
     business = _get_accessible_business(request)
     booking = get_object_or_404(Booking, id=booking_id, business=business)
+    if booking.status not in ('pending', 'confirmed', 'no_show'):
+        messages.error(request, 'Δεν μπορείτε να αλλάξετε αυτή την κατάσταση ραντεβού.')
+        return redirect('businesses:booking_list')
     old_status = booking.status
     booking.status = 'completed'
     booking.save()
@@ -1364,8 +1384,8 @@ def mark_completed(request, booking_id):
     )
 
     messages.success(request, f'Το ραντεβού #{booking.id} ολοκληρώθηκε.')
-    next_url = request.POST.get('next', '').strip()
-    if next_url.startswith('/'):
+    next_url = safe_next_url(request, request.POST.get('next'))
+    if next_url:
         return redirect(next_url)
     return redirect('businesses:booking_list')
 

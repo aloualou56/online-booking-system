@@ -1,10 +1,9 @@
 package gr.reserva.app
 
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Bitmap
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Bundle
 import android.view.View
@@ -18,7 +17,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var progressBar: ProgressBar
     private val APP_URL = "https://reserva.gr"
-    private val BOOKINGS_URL = "$APP_URL/accounts/my-bookings/"
+
+    // Only these exact hosts (over https) are loaded inside the WebView;
+    // everything else opens in the external browser / matching app.
+    private val APP_HOSTS = setOf("reserva.gr", "www.reserva.gr")
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -51,7 +53,8 @@ class MainActivity : AppCompatActivity() {
             builtInZoomControls = false
             displayZoomControls = false
             mediaPlaybackRequiresUserGesture = false
-            allowFileAccess = true
+            allowFileAccess = false
+            allowContentAccess = false
         }
 
         // Service workers require this to be enabled
@@ -61,13 +64,16 @@ class MainActivity : AppCompatActivity() {
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                val url = request.url.toString()
-                return if (url.startsWith(APP_URL)) {
-                    false  // Keep all reserva.gr links inside the app
-                } else {
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                    true
+                val uri = request.url
+                if (isAppUrl(uri)) {
+                    return false  // Keep reserva.gr pages inside the app
                 }
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, uri))
+                } catch (e: ActivityNotFoundException) {
+                    // No app can handle this link; ignore it.
+                }
+                return true
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
@@ -76,11 +82,6 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView, url: String) {
                 progressBar.visibility = View.GONE
-                // When any page finishes loading while online, silently cache
-                // the bookings page so it's available when offline.
-                if (isOnline()) {
-                    cacheBookingsInBackground(view)
-                }
             }
 
             override fun onReceivedError(
@@ -100,30 +101,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * Silently fetches /accounts/my-bookings/ via JavaScript so the service
-     * worker intercepts it and stores the response in its cache. This ensures
-     * the user's appointment dates/times are viewable offline even if they
-     * haven't manually navigated to the bookings page this session.
-     *
-     * Uses `credentials: 'include'` so the request carries the session cookie —
-     * without it, the server returns a login redirect instead of booking data.
-     */
-    private fun cacheBookingsInBackground(view: WebView) {
-        val script = """
-            (function() {
-                fetch('$BOOKINGS_URL', { credentials: 'include' })
-                    .catch(function() {});
-            })();
-        """.trimIndent()
-        view.evaluateJavascript(script, null)
-    }
-
-    private fun isOnline(): Boolean {
-        val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
-        val network = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(network) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    private fun isAppUrl(uri: Uri): Boolean {
+        val host = uri.host?.lowercase() ?: return false
+        return uri.scheme.equals("https", ignoreCase = true) &&
+            host in APP_HOSTS &&
+            (uri.port == -1 || uri.port == 443)
     }
 
     private fun setupBackNavigation() {

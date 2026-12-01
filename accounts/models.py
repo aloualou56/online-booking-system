@@ -90,29 +90,44 @@ class CustomUser(AbstractUser):
 
     def generate_otp(self):
         """Generate a 6-digit OTP valid for 10 minutes."""
+        from .security import clear_otp_failures
         otp = ''.join(secrets.choice(string.digits) for _ in range(6))
         self.email_otp = otp
         self.email_otp_expires_at = timezone.now() + timedelta(minutes=10)
         self.save(update_fields=['email_otp', 'email_otp_expires_at'])
+        clear_otp_failures(f'user-email:{self.pk}')
         return otp
 
     def generate_phone_otp(self):
         """Generate a 6-digit phone OTP valid for 10 minutes."""
+        from .security import clear_otp_failures
         otp = ''.join(secrets.choice(string.digits) for _ in range(6))
         self.phone_otp = otp
         self.phone_otp_expires_at = timezone.now() + timedelta(minutes=10)
         self.save(update_fields=['phone_otp', 'phone_otp_expires_at'])
+        clear_otp_failures(f'user-phone:{self.pk}')
         return otp
+
+    def _check_otp(self, field, expires_field, scope, otp):
+        """Constant-time OTP check; the code is burned after too many wrong tries."""
+        from .security import otp_matches, register_otp_failure, clear_otp_failures
+        stored = getattr(self, field)
+        expires_at = getattr(self, expires_field)
+        if not stored or not expires_at or timezone.now() > expires_at:
+            return False
+        if otp_matches(stored, otp):
+            clear_otp_failures(scope)
+            return True
+        if register_otp_failure(scope):
+            # Brute-force protection: invalidate the code, a new one must be requested.
+            setattr(self, field, None)
+            setattr(self, expires_field, None)
+            self.save(update_fields=[field, expires_field])
+        return False
 
     def verify_otp(self, otp):
         """Verify the OTP and check if it's not expired."""
-        if not self.email_otp:
-            return False
-        if self.email_otp != otp:
-            return False
-        if timezone.now() > self.email_otp_expires_at:
-            return False
-        return True
+        return self._check_otp('email_otp', 'email_otp_expires_at', f'user-email:{self.pk}', otp)
 
     def mark_email_verified(self):
         """Mark email as verified and clear OTP."""
@@ -123,13 +138,7 @@ class CustomUser(AbstractUser):
 
     def verify_phone_otp(self, otp):
         """Verify phone OTP and check if it's not expired."""
-        if not self.phone_otp:
-            return False
-        if self.phone_otp != otp:
-            return False
-        if timezone.now() > self.phone_otp_expires_at:
-            return False
-        return True
+        return self._check_otp('phone_otp', 'phone_otp_expires_at', f'user-phone:{self.pk}', otp)
 
     def mark_phone_verified(self):
         """Mark phone as verified and clear phone OTP."""

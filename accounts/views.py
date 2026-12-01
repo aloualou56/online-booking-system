@@ -2,7 +2,10 @@ from django.conf import settings
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth import authenticate, login as auth_login, logout as auth_logout
 from django.contrib.auth.forms import PasswordResetForm
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError
 from django.contrib.auth.decorators import login_required
+from django.views.decorators.http import require_POST
 from django.views.decorators.http import require_http_methods
 from django.views.decorators.cache import never_cache
 from django.contrib import messages
@@ -16,6 +19,9 @@ from urllib.parse import urlencode
 import subprocess
 import json
 from .models import CustomUser
+from .security import (
+    safe_next_url, client_ip, hit_rate_limit, is_rate_limited, reset_rate_limit,
+)
 from .otp_utils import send_otp_email, resend_otp, send_professional_registration_otps
 from businesses.models import Business, BusinessDeletionRequest
 from notifications.models import News
@@ -36,6 +42,16 @@ def login_view(request):
 
         user = None
 
+        # Brute-force protection: per IP and per account identifier.
+        ip_key = f'login-ip:{client_ip(request)}'
+        id_key = f'login-id:{login_identifier.lower()}'
+        if is_rate_limited(ip_key, 30) or is_rate_limited(id_key, 10):
+            messages.error(request, 'Πάρα πολλές αποτυχημένες προσπάθειες. Δοκιμάστε ξανά σε 15 λεπτά.')
+            return render(request, 'accounts/login.html', {
+                'entered_username': login_identifier,
+                'hide_sidebar': True,
+            })
+
         # Allow authentication with either username or email address.
         if login_identifier:
             email_candidates = CustomUser.objects.filter(
@@ -51,14 +67,17 @@ def login_view(request):
                 user = authenticate(request, username=login_identifier, password=password)
 
         if user is not None:
+            reset_rate_limit(id_key)
             auth_login(request, user)
             if remember:
                 request.session.set_expiry(settings.SESSION_COOKIE_AGE)
             else:
                 request.session.set_expiry(0)
-            next_url = request.GET.get('next', '')
+            next_url = safe_next_url(request, request.GET.get('next', ''))
             return redirect(next_url if next_url else 'accounts:redirect_after_login')
         else:
+            hit_rate_limit(ip_key, 30, 15 * 60)
+            hit_rate_limit(id_key, 10, 15 * 60)
             # Inactive unverified customers cannot authenticate yet.
             # If credentials are correct, guide them back to OTP verification and resend a code.
             unverified_user = CustomUser.objects.filter(
@@ -140,8 +159,17 @@ def register_customer(request):
                 'form_data': form_data,
             })
 
-        if CustomUser.objects.filter(email=email).exists():
+        if CustomUser.objects.filter(email__iexact=email).exists():
             messages.error(request, 'Αυτό το email υπάρχει ήδη.')
+            return render(request, 'accounts/register_customer.html', {
+                'hide_sidebar': True,
+                'form_data': form_data,
+            })
+
+        try:
+            validate_password(password, user=CustomUser(username=username, email=email))
+        except ValidationError as exc:
+            messages.error(request, ' '.join(exc.messages))
             return render(request, 'accounts/register_customer.html', {
                 'hide_sidebar': True,
                 'form_data': form_data,
@@ -239,6 +267,11 @@ def register_professional(request):
                 errors.append('Συμπληρώστε την προσαρμοσμένη κατηγορία στα Ελληνικά.')
             if not custom_category_en:
                 errors.append('Συμπληρώστε την προσαρμοσμένη κατηγορία στα Αγγλικά.')
+
+        try:
+            validate_password(password, user=CustomUser(username=username, email=email))
+        except ValidationError as exc:
+            errors.extend(exc.messages)
 
         if errors:
             return render(request, 'accounts/register_professional.html', {
@@ -401,6 +434,9 @@ def resend_verification_otp(request):
     if not user_id:
         return JsonResponse({'success': False, 'message': 'No pending account'})
 
+    if hit_rate_limit(f'resend-otp:{user_id}', 3, 10 * 60) or hit_rate_limit(f'resend-otp-ip:{client_ip(request)}', 10, 60 * 60):
+        return JsonResponse({'success': False, 'message': 'Πάρα πολλά αιτήματα. Δοκιμάστε ξανά σε λίγα λεπτά.'}, status=429)
+
     try:
         user = CustomUser.objects.get(id=user_id)
         if resend_otp(user):
@@ -501,6 +537,9 @@ def resend_professional_verification_otp(request):
         user = CustomUser.objects.get(id=user_id, role='professional', is_active=False)
     except CustomUser.DoesNotExist:
         return JsonResponse({'success': False, 'message': 'User not found'})
+
+    if hit_rate_limit(f'resend-pro-otp:{user_id}', 3, 10 * 60) or hit_rate_limit(f'resend-otp-ip:{client_ip(request)}', 10, 60 * 60):
+        return JsonResponse({'success': False, 'message': 'Πάρα πολλά αιτήματα. Δοκιμάστε ξανά σε λίγα λεπτά.'}, status=429)
 
     sent_ok, _, failed_channel = send_professional_registration_otps(user)
     if not sent_ok:
@@ -637,9 +676,9 @@ def _default_post_login_url(request):
 @login_required
 def welcome_flow(request):
     """Optional welcome flow shown on first login and available anytime from navigation."""
-    next_url = (request.GET.get('next') or '').strip()
+    next_url = safe_next_url(request, request.GET.get('next'), '')
     default_next = _default_post_login_url(request)
-    if not next_url.startswith('/'):
+    if not next_url:
         next_url = default_next
 
     role_features = {
@@ -682,8 +721,8 @@ def complete_welcome_flow(request):
         request.user.has_seen_welcome_flow = True
         request.user.save(update_fields=['has_seen_welcome_flow'])
 
-    next_url = (request.POST.get('next') or '').strip()
-    if not next_url.startswith('/'):
+    next_url = safe_next_url(request, request.POST.get('next'))
+    if not next_url:
         next_url = _default_post_login_url(request)
 
     return redirect(next_url)
@@ -924,6 +963,14 @@ def perform_account_switch(request, user_id):
         return redirect('accounts:switch_account')
 
     if request.method == 'POST':
+        # Matching email/phone is not proof of ownership (both are user-editable),
+        # so the target account's own password is required.
+        password = request.POST.get('password', '')
+        authenticated = authenticate(request, username=target_user.username, password=password)
+        if authenticated is None or authenticated.pk != target_user.pk or not authenticated.is_active:
+            messages.error(request, 'Λάθος κωδικός για τον λογαριασμό προορισμού.')
+            return redirect('accounts:perform_account_switch', user_id=target_user.id)
+
         # Clear any previous session data
         if 'customer_mode' in request.session:
             del request.session['customer_mode']
@@ -931,8 +978,7 @@ def perform_account_switch(request, user_id):
             del request.session['active_employee_profile_id']
 
         # Login as the target user
-        from django.contrib.auth import login as auth_login
-        auth_login(request, target_user, backend='django.contrib.auth.backends.ModelBackend')
+        auth_login(request, authenticated)
 
         messages.success(request, f'Μεταβήκατε στον λογαριασμό: {target_user.get_full_name() or target_user.username} ({target_user.get_role_display()})')
 
@@ -1026,8 +1072,8 @@ def switch_employee_workplace(request, employee_id):
     request.session['active_employee_profile_id'] = target_profile.id
     messages.success(request, f'Ενεργή θέση: {target_profile.business.name} ({target_profile.name})')
 
-    next_url = (request.GET.get('next') or '').strip()
-    if next_url and next_url.startswith('/'):
+    next_url = safe_next_url(request, request.GET.get('next'))
+    if next_url:
         return redirect(next_url)
     return redirect('accounts:employee_dashboard')
 
@@ -1314,6 +1360,7 @@ def employee_bookings(request):
 
 
 @login_required
+@require_POST
 def employee_mark_no_show(request, booking_id):
     """Employee marks assigned booking as no-show."""
     if not request.user.is_employee:
@@ -1354,6 +1401,7 @@ def employee_mark_no_show(request, booking_id):
 
 
 @login_required
+@require_POST
 def employee_mark_completed(request, booking_id):
     """Employee marks assigned booking as completed."""
     if not request.user.is_employee:
@@ -1394,6 +1442,7 @@ def employee_mark_completed(request, booking_id):
 
 
 @login_required
+@require_POST
 def employee_confirm_booking(request, booking_id):
     """Employee confirms a pending booking assigned to them."""
     if not request.user.is_employee:
@@ -1439,6 +1488,7 @@ def employee_confirm_booking(request, booking_id):
 
 
 @login_required
+@require_POST
 def employee_reject_booking(request, booking_id):
     """Employee rejects a pending/confirmed booking assigned to them."""
     if not request.user.is_employee:

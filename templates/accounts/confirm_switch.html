@@ -43,6 +43,11 @@
             <!-- Action Buttons -->
             <form method="post" class="text-center">
                 {% csrf_token %}
+                <div class="mb-3 text-start mx-auto" style="max-width: 360px;">
+                    <label for="switch-password" class="form-label">Κωδικός του λογαριασμού «{{ target_user.username }}»</label>
+                    <input type="password" name="password" id="switch-password" class="form-control" autocomplete="current-password" required>
+                    <div class="form-text">Για λόγους ασφαλείας, χρειάζεται ο κωδικός του λογαριασμού στον οποίο μεταβαίνετε.</div>
+                </div>
                 <button type="submit" class="btn btn-primary btn-lg me-3">
                     <i class="fas fa-sign-in-alt me-2"></i>Ναι, Μετάβαση
                 </button>

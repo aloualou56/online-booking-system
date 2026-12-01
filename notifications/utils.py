@@ -69,7 +69,7 @@ def build_guest_short_url(booking):
 
     # Keep URL within 40 chars: <host>/g/<idhex>-<tokenprefix>
     max_token_len = 40 - len(host) - len('/g/') - len(base_prefix)
-    if max_token_len < 4:
+    if max_token_len < 8:
         return ''
 
     code = f'{base_prefix}{token[:max_token_len]}'

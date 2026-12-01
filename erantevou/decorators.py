@@ -3,38 +3,22 @@ Decorators for cross-business integration and security.
 """
 from functools import wraps
 from django.views.decorators.clickjacking import xframe_options_exempt
-from django.views.decorators.csrf import csrf_exempt
-from django.http import JsonResponse
+from django.http import HttpResponse
 
 
 def cross_business_api(view_func):
     """
-    Decorator to make API views compatible with cross-business integration.
-    Automatically handles CORS, CSRF, and iframe embedding.
+    Decorator for the public booking API views.
+    Answers CORS preflight requests; the actual CORS headers are added by
+    SecurityHeadersMiddleware, and only for its explicit allowlist of public,
+    read-only endpoints (never with credentials).
     """
     @wraps(view_func)
-    @xframe_options_exempt  # Allow embedding in iframes
+    @xframe_options_exempt
     def wrapper(request, *args, **kwargs):
-        # Handle preflight OPTIONS requests
         if request.method == 'OPTIONS':
-            response = JsonResponse({})
-            response['Access-Control-Allow-Origin'] = request.META.get('HTTP_ORIGIN', '*')
-            response['Access-Control-Allow-Methods'] = 'GET, POST, PUT, DELETE, OPTIONS'
-            response['Access-Control-Allow-Headers'] = 'Accept, Content-Type, Authorization, X-Requested-With, X-CSRFToken'
-            response['Access-Control-Allow-Credentials'] = 'true'
-            response['Access-Control-Max-Age'] = '86400'
-            return response
-
-        # Call the original view
-        response = view_func(request, *args, **kwargs)
-
-        # Add CORS headers to the response
-        origin = request.META.get('HTTP_ORIGIN')
-        if origin:
-            response['Access-Control-Allow-Origin'] = origin
-            response['Access-Control-Allow-Credentials'] = 'true'
-
-        return response
+            return HttpResponse(status=204)
+        return view_func(request, *args, **kwargs)
 
     return wrapper
 
